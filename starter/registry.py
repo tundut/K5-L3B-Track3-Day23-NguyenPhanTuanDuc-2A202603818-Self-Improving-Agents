@@ -1,10 +1,14 @@
 from pathlib import Path
+import shutil
+import tempfile
 
+from harness.contracts import atomic_text, file_hash, read_json, tree_hash, write_json
 # Giữ nguyên tên smoke ở mức module: test thay hàm này bằng bản giả.
 # Cho sẵn thêm: harness.registry_ops.snapshot(registry_dir, version) kiểm schema
 # state, checksum memory và manifest <version>.sha256.json; harness.contracts có
 # file_hash, tree_hash, write_json, atomic_text; tools.lock có verify.
-from harness.registry_ops import ReleaseBlocked, smoke, smoke_label
+from harness.registry_ops import ReleaseBlocked, smoke, smoke_label, snapshot
+from tools import lock as lock_tools
 
 
 def release(version: str, gate_report: Path, lock: Path, approve: bool) -> dict:
@@ -29,7 +33,65 @@ def release(version: str, gate_report: Path, lock: Path, approve: bool) -> dict:
 
     Xem docs/GUIDE.md § CP5, docs/CONTRACTS.md § Registry.
     """
-    raise NotImplementedError("TODO T5: release")
+    if approve is not True or version != "v1":
+        raise ReleaseBlocked("Phát hành bị chặn: cần phê duyệt tường minh và phiên bản v1")
+
+    gate_report = Path(gate_report)
+    lock = Path(lock)
+    workspace = lock.parent.parent
+    registry_dir = workspace / "versions"
+
+    try:
+        locked = lock_tools.verify(workspace, lock)
+        lock_digest = file_hash(lock)
+        report = read_json(gate_report)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ReleaseBlocked(f"Không xác minh được khóa hoặc biên bản gate: {exc}") from exc
+
+    if (
+        not isinstance(report, dict)
+        or report.get("decision") != "ACCEPT"
+        or report.get("exit_code") != 0
+        or report.get("lock_hash") != lock_digest
+        or report.get("cand_hash") != locked.get("cand_hash")
+        or report.get("prereg_hash") != locked.get("prereg_hash")
+    ):
+        raise ReleaseBlocked("Biên bản gate không đạt ACCEPT hoặc không khớp khóa")
+
+    cand_src = workspace / "candidates" / locked["candidate"]
+    if not cand_src.is_dir() or cand_src.is_symlink():
+        raise ReleaseBlocked("Thư mục ứng viên không hợp lệ")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        staged = Path(tmp) / version
+        shutil.copytree(cand_src, staged)
+        try:
+            state = read_json(staged / "state.json")
+            state["memory_sha256"] = file_hash(staged / "memory.jsonl")
+            write_json(staged / "state.json", state)
+        except (OSError, ValueError, TypeError) as exc:
+            raise ReleaseBlocked("Không cập nhật được state.json ứng viên") from exc
+
+        smoke_res = smoke(staged, workspace)
+        if not isinstance(smoke_res, dict) or smoke_res.get("passed") != 3 or smoke_res.get("total") != 3:
+            raise ReleaseBlocked("Smoke test trước phát hành không đạt 3/3")
+
+        snap_hash = tree_hash(staged)
+        dest = registry_dir / version
+        if dest.exists():
+            if dest.is_symlink() or not dest.is_dir() or tree_hash(dest) != snap_hash:
+                raise ReleaseBlocked("Snapshot phiên bản đích đã tồn tại nhưng không khớp hash")
+        else:
+            shutil.copytree(staged, dest)
+
+        write_json(registry_dir / f"{version}.sha256.json", {"snapshot_hash": snap_hash})
+        atomic_text(registry_dir / "ACTIVE", f"{version}\n")
+
+    return {
+        "active": version,
+        "smoke": smoke_label(smoke_res),
+        "snapshot_hash": snap_hash,
+    }
 
 
 def rollback(to: str, registry_dir: Path) -> dict:
@@ -46,4 +108,21 @@ def rollback(to: str, registry_dir: Path) -> dict:
 
     Xem docs/GUIDE.md § CP5, docs/CONTRACTS.md § Registry.
     """
-    raise NotImplementedError("TODO T5: rollback")
+    registry_dir = Path(registry_dir)
+    snap_path, state = snapshot(registry_dir, to)
+    smoke_res = smoke(snap_path)
+    if not isinstance(smoke_res, dict) or smoke_res.get("passed") != 3 or smoke_res.get("total") != 3:
+        raise ReleaseBlocked("Smoke test khi rollback không đạt 3/3")
+
+    active_file = registry_dir / "ACTIVE"
+    current = active_file.read_text(encoding="utf-8").strip() if active_file.is_file() else ""
+    if current != to:
+        atomic_text(active_file, f"{to}\n")
+
+    return {
+        "active": to,
+        "smoke": smoke_label(smoke_res),
+        "state_restored": True,
+        "state_sha256": file_hash(snap_path / "state.json"),
+        "memory_sha256": state["memory_sha256"],
+    }
