@@ -1,8 +1,12 @@
 {
-  "target_cluster": "_(điền)_",
-  "hypothesis": "_(điền)_",
-  "lesson": "_(điền)_",
-  "evidence_task_ids": [],
-  "predicted_delta_pp": null,
-  "predicted_token_change_pct": null
+  "target_cluster": "chunk:edge_empty",
+  "hypothesis": "Bản vá v0 của họ chunk giữ được phần dư cuối để qua test công khai, nhưng bỏ sót kiểm tra biên đầu vào rỗng và size <= 0 được nêu trong issue.",
+  "lesson": "For chunking operations, reject empty input and nonpositive batch size instead of returning an empty list. Ensure the slice range keeps the final partial batch.",
+  "evidence_task_ids": [
+    "dev-chunk-50ce085b3a",
+    "dev-chunk-5a0b7d48d0",
+    "dev-chunk-f227677edf"
+  ],
+  "predicted_delta_pp": 15.0,
+  "predicted_token_change_pct": 5.0
 }
